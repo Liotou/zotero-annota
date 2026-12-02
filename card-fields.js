@@ -152,6 +152,16 @@ var AnnotaCardFields = {
 		return values ? { values, references: "" } : null;
 	},
 
+	// Valeurs actuelles des champs d'une annotation, ou null (commentaire libre).
+	valuesOf(item) {
+		let cfg = this.entryFor(Annota.keyForItem(item));
+		if (!cfg) return null;
+		let r = this.resolve(cfg.entry, cfg.schema, item.libraryID, {
+			id: item.key, color: item.annotationColor, comment: item.annotationComment
+		});
+		return r ? r.values : null;
+	},
+
 	// La carte s'applique-t-elle à cette couleur ? Il faut des champs à
 	// saisir, et un commentaire construit à partir d'eux (pas de {{ai}}).
 	entryFor(color) {
@@ -212,11 +222,15 @@ var AnnotaCardFields = {
 				for (let form of doc.querySelectorAll(".annota-card-form")) {
 					let card = form.closest(".preview");
 					if (card && card._annotaObserver) card._annotaObserver.disconnect();
+					if (card) card._annotaObserver = card._annotaCtx = null;
+					let popup = card && card.closest(".annotation-popup");
+					if (popup) popup.style.removeProperty("width");
 					let native = card && card.querySelector(":scope > .comment");
 					if (native) native.style.removeProperty("display");
 					form.remove();
 				}
 				for (let hook of doc.querySelectorAll(".annota-card-hook")) hook.remove();
+				doc._annotaPopupWatch = null;
 			}
 			catch (e) {}
 		}
@@ -331,13 +345,31 @@ var AnnotaCardFields = {
 		card._annotaCtx = {
 			reader,
 			// Toujours l'état courant : la fenêtre suit les enregistrements.
-			get annotation() { return self.popupAnnotation(reader, card) || first; }
+			get annotation() {
+				first = self.popupAnnotation(reader, card) || first;
+				return first;
+			}
 		};
-		let obs = new card.ownerDocument.defaultView.MutationObserver(() => {
-			if (card._annotaBusy) return;
+		// Le lecteur ne remplace pas la fenêtre quand le commentaire change ou
+		// qu'on passe à une autre annotation : il en modifie l'intérieur (texte
+		// et identifiant de l'éditeur). On observe donc tout, sauf ce que le
+		// formulaire change lui-même.
+		let obs = new card.ownerDocument.defaultView.MutationObserver((muts) => {
+			if (card._annotaBusy || !card.isConnected) return;
+			let form = card.querySelector(":scope > .annota-card-form");
+			let native = card.querySelector(":scope > .comment");
+			let ours = m => (form && form.contains(m.target))
+				|| (m.type === "attributes" && m.target === native)
+				|| (m.type === "childList" && m.target === card
+					&& [...m.addedNodes, ...m.removedNodes].every(n =>
+						n.classList && n.classList.contains("annota-card-form")));
+			if ([...muts].every(ours)) return;
 			this.ensure(card).catch(e => log("champs de carte : " + e));
 		});
-		obs.observe(card, { childList: true });
+		obs.observe(card, {
+			childList: true, subtree: true, characterData: true,
+			attributes: true, attributeFilter: ["id", "style"]
+		});
 		card._annotaObserver = obs;
 		this.ensure(card).catch(e => log("champs de carte : " + e));
 	},
@@ -349,7 +381,8 @@ var AnnotaCardFields = {
 		let doc = card.ownerDocument;
 		let form = card.querySelector(":scope > .annota-card-form");
 		let native = card.querySelector(":scope > .comment");
-		let cfg = this.entryFor(Annota.colorKey(annotation.color, annotation.type));
+		let cfg = ["highlight", "underline", "image"].includes(annotation.type)
+			? this.entryFor(Annota.colorKey(annotation.color, annotation.type)) : null;
 		let att = Zotero.Items.get(reader.itemID);
 		if (!this._store) await this.load();
 		let resolved = cfg && att ? this.resolve(cfg.entry, cfg.schema, att.libraryID, annotation) : null;
@@ -359,6 +392,16 @@ var AnnotaCardFields = {
 		let canFill = !!(cfg && resolved && !annotation.readOnly && Annota.entryUsesProvider(cfg.entry));
 		let hook = card._annotaHook;
 		if (hook) hook.style.display = canFill ? "inline-flex" : "none";
+
+		// La fenêtre du PDF passe d'une annotation à l'autre : un formulaire ne
+		// sert que la sienne. Ce qui y restait à enregistrer l'est d'abord.
+		if (form && form._annotaID !== annotation.id) {
+			this.flush(card, form);
+			card._annotaBusy = true;
+			form.remove();
+			card._annotaBusy = false;
+			form = null;
+		}
 
 		// Zotero n'affiche le commentaire que pour une carte sélectionnée ou
 		// commentée : sans lui, pas de formulaire non plus.
@@ -378,6 +421,7 @@ var AnnotaCardFields = {
 				if (form) form.remove();
 				form = this.build(doc, card, cfg);
 				form._annotaColor = annotation.color;
+				form._annotaID = annotation.id;
 				// Fenêtre du PDF : son en-tête n'accueille pas de plugin, le
 				// bouton qui remplit tous les champs vides va au pied.
 				if (card._annotaPopup) {
@@ -391,10 +435,10 @@ var AnnotaCardFields = {
 			if (popup) popup.style.width = "320px";
 			// Toujours juste avant le commentaire natif, qui reste masqué.
 			if (form.nextSibling !== native) card.insertBefore(form, native);
-			native.style.display = "none";
-			// Pas de réécriture sous les doigts : un champ en cours de saisie
-			// garde ce qui y est tapé.
-			if (!form.contains(doc.activeElement) && !form._dirty) this.fill(form, resolved);
+			if (native.style.display !== "none") native.style.display = "none";
+			// Pas de réécriture sous les doigts : un champ retouché garde ce qui
+			// y est tapé ; les autres suivent le commentaire.
+			this.fill(form, resolved, form._dirty || form.contains(doc.activeElement));
 			form._annotaRefs = resolved.references;
 		}
 		finally {
@@ -626,11 +670,21 @@ var AnnotaCardFields = {
 			.replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
 	},
 
-	fill(form, resolved) {
-		form._raw = Object.assign({}, resolved.values);
+	// keep : saisie en cours, les champs retouchés ne sont pas remplacés.
+	fill(form, resolved, keep) {
+		let before = form._raw || {};
+		let raw = Object.assign({}, resolved.values);
+		form._raw = raw;
 		for (let name of Object.keys(form._fields)) {
 			let { f, el, ai } = form._fields[name];
 			let v = resolved.values[name] || "";
+			if (keep && !ai) {
+				let shown = f.type === "check" ? (el.checked ? "true" : "") : String(el.value || "").trim();
+				let old = f.type === "check" ? (before[name] ? "true" : "") : this.plain(before[name]).trim();
+				if (shown !== old) { raw[name] = before[name] || ""; continue; }
+				// Même valeur : ne pas toucher au curseur ni à l'espace final.
+				if (f.type !== "check" && shown === this.plain(v).trim()) continue;
+			}
 			if (ai) {
 				el.textContent = this.plain(v);
 				el.style.display = v ? "" : "none";
@@ -670,11 +724,22 @@ var AnnotaCardFields = {
 		}, delay);
 	},
 
-	async item(card) {
+	// Enregistre sans attendre ce qui a été tapé.
+	flush(card, form) {
+		if (!form._dirty) return;
+		if (form._timer) card.ownerDocument.defaultView.clearTimeout(form._timer);
+		form._timer = null;
+		this.save(card, form).catch(e => log("champs de carte : " + e));
+	},
+
+	// Annotation du formulaire (celle pour laquelle il a été construit), ou
+	// celle de la carte quand elle n'en a pas.
+	async item(card, form) {
 		let { reader, annotation } = card._annotaCtx;
+		let id = (form && form._annotaID) || annotation.id;
 		let att = await Zotero.Items.getAsync(reader.itemID);
 		if (!att) return null;
-		return Zotero.Items.getByLibraryAndKeyAsync(att.libraryID, annotation.id);
+		return Zotero.Items.getByLibraryAndKeyAsync(att.libraryID, id);
 	},
 
 	// Commentaire recomposé selon la mise en page de la couleur.
@@ -689,7 +754,7 @@ var AnnotaCardFields = {
 	},
 
 	async save(card, form) {
-		let item = await this.item(card);
+		let item = await this.item(card, form);
 		if (!item) return;
 		let values = this.read(form);
 		let comment = this.compose(item, form, values);
@@ -720,7 +785,7 @@ var AnnotaCardFields = {
 			card.ownerDocument.defaultView.clearTimeout(form._timer);
 			form._timer = null;
 		}
-		let item = await this.item(card);
+		let item = await this.item(card, form);
 		if (!item) return;
 		let cfg = this.entryFor(Annota.keyForItem(item));
 		if (!cfg) return;
@@ -744,6 +809,18 @@ var AnnotaCardFields = {
 			if (comment === null) return;
 			let filled = built.values || values;
 			let refs = built.refs || (form && form._annotaRefs) || (known && known.references) || "";
+			// Champs retouchés pendant que le modèle travaillait : gardés.
+			if (form) {
+				let now = this.read(form);
+				let changed = Object.keys(now).filter(n => now[n] !== values[n]
+					&& !(Array.isArray(only) && only.includes(n)));
+				if (changed.length) {
+					filled = Object.assign({}, filled);
+					for (let n of changed) filled[n] = now[n];
+					form._annotaRefs = refs;
+					comment = this.compose(item, form, filled);
+				}
+			}
 			this.remember(item, filled, refs, comment);
 			item.annotationComment = comment;
 			Annota.setFailedTag(item, false);

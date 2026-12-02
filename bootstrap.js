@@ -759,27 +759,52 @@ Annota = {
 				return;
 			}
 		}
+		let noAI = false;
 		if (callsProvider) {
 			let notReady = this.providerReadyError();
 			if (notReady) {
 				toast("Annota", notReady, "error");
-				return;
+				// Sans modèle, la saisie s'écrit quand même.
+				if (!filled) return;
+				noAI = true;
 			}
 		}
 
 		this.inProgress.add(id);
 		let usedPlaceholder = false;
+		// Valeurs saisies dans le popup de sélection juste avant validation.
+		// Prises tout de suite : une autre sélection pourrait les remplacer.
+		let fields = isImage ? {} : Object.assign({}, this.takePendingFields(text) || {});
+		let ctx = this.getContext(item);
+		// Dernier commentaire écrit ici, pour reconnaître une retouche faite
+		// par l'utilisateur pendant que le modèle travaille.
+		let written = existing;
+		// La saisie seule, mise en forme sans le modèle.
+		let writeTyped = async () => {
+			let it = await Zotero.Items.getAsync(id);
+			if (!it) return;
+			let typed = this.composeFields(entry, { text, ctx, comment: existing, values: fields });
+			if (!typed.trim()) return;
+			this.rememberFields(it, { values: fields, refs: ctx.references || "" }, typed);
+			it.annotationComment = typed;
+			await it.saveTx();
+			written = typed;
+		};
 		try {
-			if (getPref("showPlaceholder", true) && callsProvider) {
+			// La saisie apparaît aussitôt ; le modèle complète ensuite. Elle
+			// n'attend plus sa réponse, et ne dépend plus de sa réussite.
+			if (filled && (noAI || !this.entryNeedsAI(entry))) {
+				await writeTyped();
+				if (noAI) return;
+			}
+			else if (getPref("showPlaceholder", true) && callsProvider) {
 				item.annotationComment = PLACEHOLDER;
 				await item.saveTx();
 				usedPlaceholder = true;
+				written = PLACEHOLDER;
 			}
 
 			let tBuild = Date.now();
-			let ctx = this.getContext(item);
-			// Valeurs saisies dans le popup de sélection juste avant validation.
-			let fields = isImage ? {} : this.takePendingFields(text);
 			// Résolution des références différée : buildComment ne l'appelle que
 			// si le commentaire ou le modèle s'en sert. Elle ouvre le PDF et en
 			// parcourt les liens, ce qui se paie en secondes.
@@ -803,6 +828,23 @@ Annota = {
 			// Recharger l'item au cas où il aurait changé pendant l'appel réseau.
 			let fresh = await Zotero.Items.getAsync(id);
 			if (!fresh) return;
+			let now = String(fresh.annotationComment || "").trim();
+			if (now && now !== written.trim()) {
+				// Retouché entre-temps : on complète ce qui est resté vide, sans
+				// rien remplacer. Commentaire libre : on n'y touche pas.
+				let cur = AnnotaCardFields && AnnotaCardFields.valuesOf(fresh);
+				if (!cur || this.entryNeedsAI(entry)) {
+					log("annotation " + id + " retouchée pendant la génération : conservée");
+					return;
+				}
+				let merged = Object.assign({}, cur);
+				for (let n of Object.keys(built.values || {})) {
+					let typed = String(fields[n] || "").trim();
+					if (!typed && !String(merged[n] || "").trim()) merged[n] = built.values[n];
+				}
+				built.values = merged;
+				comment = this.composeFields(entry, { text, ctx, comment: existing, values: merged });
+			}
 			this.rememberFields(fresh, built, comment);
 			fresh.annotationComment = comment;
 			this.setFailedTag(fresh, false);   // succès : l'échec précédent s'efface
@@ -825,6 +867,11 @@ Annota = {
 		catch (e) {
 			log("Generation error: " + e);
 			toast("Annota", this.t("gen.failed", { msg: e.message || e }), "error");
+			// Échec du modèle : ce qui a été tapé est gardé.
+			if (filled && (written === existing || written === PLACEHOLDER)) {
+				try { await writeTyped(); }
+				catch (e2) { log("saisie non écrite : " + e2); }
+			}
 			await this.markFailed(id, String(e.message || e));
 		}
 		finally {
@@ -3277,6 +3324,7 @@ Annota = {
 
 	_selectionListener: null,
 	_pendingFields: null,          // { text, values, ts, color }
+	_pendingOlder: [],             // saisies d'une sélection précédente, non consommées
 	_lastColor: null,              // dernière couleur réellement traitée
 
 	// Union des champs de toutes les couleurs, dédoublonnée par nom.
@@ -3356,12 +3404,25 @@ Annota = {
 
 	// consume=false : consulter sans effacer (pour décider s'il faut agir).
 	_matchPending(text, consume) {
+		let now = Date.now();
+		this._pendingOlder = this._pendingOlder.filter(x => now - x.ts <= 600000);
+		if (this._pendingFields && now - this._pendingFields.ts > 600000) this._pendingFields = null;
+		let b = this._normText(text);
+		let same = x => this._normText(x.text) === b;
 		let p = this._pendingFields;
+		// Une autre sélection a pu être ouverte depuis : la saisie faite pour
+		// ce passage exact a été mise de côté.
+		if (b && !(p && same(p))) {
+			let old = this._pendingOlder.find(same);
+			if (old) {
+				if (consume) this._pendingOlder = this._pendingOlder.filter(x => x !== old);
+				return old.values;
+			}
+		}
 		if (!p) return null;
-		let age = Date.now() - p.ts;
-		if (age > 600000) { this._pendingFields = null; return null; }
+		let age = now - p.ts;
 
-		let a = this._normText(p.text), b = this._normText(text);
+		let a = this._normText(p.text);
 		let how = "";
 		if (a && b && a === b) how = "texte identique";
 		else if (a && b && (a.startsWith(b.slice(0, 40)) || b.startsWith(a.slice(0, 40)))) {
@@ -3577,6 +3638,11 @@ Annota = {
 		// Mémorisé au fil de la frappe : la validation se fait ensuite en
 		// cliquant une couleur dans le popup de Zotero.
 		const sync = () => {
+			let prev = this._pendingFields;
+			if (prev && prev.text !== text && this._hasFilledValues(prev.values)) {
+				this._pendingOlder = [prev].concat(this._pendingOlder).slice(0, 3);
+			}
+			this._pendingOlder = this._pendingOlder.filter(x => x.text !== text);
 			this._pendingFields = { text, values, ts: Date.now(), color: current };
 		};
 
@@ -3765,6 +3831,13 @@ Annota = {
 
 	// Valeurs des champs d'une annotation écrite par Annota, pour les
 	// réafficher dans sa carte du lecteur (card-fields.js).
+	// Commentaire fait des seuls champs, selon la mise en page de la couleur.
+	composeFields(entry, { text, ctx, comment, values }) {
+		let vars = this.buildVars({ text, ctx, comment: comment || "", fields: values });
+		vars.ai = "";
+		return String(this.renderTemplate(this.effectiveTemplate(entry), vars) || "");
+	},
+
 	rememberFields(item, built, comment) {
 		if (!AnnotaCardFields || !built || !built.values) return;
 		if (!Object.keys(built.values).length) return;
