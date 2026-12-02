@@ -3,9 +3,9 @@
     "annota@equiriconi": {
       "updates": [
         {
-          "version": "2.46.0",
-          "update_link": "https://github.com/Liotou/zotero-annota/releases/download/v2.46.0/annota.xpi",
-          "update_hash": "sha256:25b3a72026339e2c7d25cb158321e90e2b05e0634427b7ac5a36b1a132a964cc",
+          "version": "2.46.1",
+          "update_link": "https://github.com/Liotou/zotero-annota/releases/download/v2.46.1/annota.xpi",
+          "update_hash": "sha256:ebfa19e8a903796a18e4c3ac9927d054ea374aadc1c535ea18803484434756db",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",
